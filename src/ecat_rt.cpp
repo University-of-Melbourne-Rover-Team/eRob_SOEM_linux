@@ -453,10 +453,41 @@ bool ecat_rt_start(int cycle_time_us) {
     return true;
 }
 
-void ecat_rt_set_goal(int slave, int32_t goal) {
-    //TODO: implement
+// TODO: Check goal and motor state on hardware
+/**
+ * @brief Sets goal for a motor in CSP mode, storing using atomic variables
+ * 
+ * @param slave Target motor 
+ * @param goal Target goal in encoder counts 
+ * @return true if operation succesful 
+ * @return false if slave is out of range or motor is not in CSP mode
+ */
+bool ecat_rt_set_goal(int slave, int32_t goal) {
+    //Check if slave is in range and is in position mode
+    if (slave < 1 || slave > config::NUM_MOTORS || config::MOTOR_MODES[slave - 1] != MODE_CSP) {
+        return false;
+    }
+    // Set goal and then store has goal
+    shared_motor_t &shared = shared_motors[slave];
+    shared.goal.store(goal, std::memory_order_relaxed);
+    shared.has_goal.store(true, std::memory_order_release);
+    return true;
 }
-
-void ecat_rt_motor_state(int slave, int32_t *position, int32_t *velocity) {
-    //TODO: implement
+// TODO: Confirm units of each
+/**
+ * @brief Report current position and velocity of a particular motor
+ * 
+ * @param slave Motor to be checked
+ * @param position Actual position in encoder counts
+ * @param velocity Actual velocity in counts/s
+ * @return true if succesful
+ * @return false if motor is out of range
+ */
+bool ecat_rt_motor_state(int slave, int32_t *position, int32_t *velocity) {
+    if (slave < 1 || slave > config::NUM_MOTORS) {
+        return false;
+    }
+    *position = shared_motors[slave].actual_position.load(std::memory_order_relaxed);
+    *velocity = shared_motors[slave].actual_velocity.load(std::memory_order_relaxed);
+    return true;
 }

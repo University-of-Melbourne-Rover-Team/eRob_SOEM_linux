@@ -60,18 +60,53 @@ bool bind_command_socket() {
 }
 
 
-/*
- * Parse the targets in a MotorCommand to the RT thread
+/**
+ * @brief Parse the targets in a MotorCommand to the RT thread
+ * 
+ * @param buf Command buffer from socket 
+ * @param len Length of command
  */
 void handle_command(const uint8_t *buf, ssize_t len) {
-    //TODO: implement
+    ethercat::MotorCommand command;
+    if (!command.ParseFromArray(buf, (int)len)) {
+        // NB: Can remove after testing if printing too much
+        printf("WARNING: received an invalid MotorCommand\n");
+        return;
+    }
+     
+    for (const ethercat::MotorTarget &target : command.targets()) {
+        if (!std::isfinite(target.position_deg())) {
+            continue;
+        }
+        if (!ecat_rt_set_goal((int)target.slave_index(), angle2count(target.position_deg()))) {
+            // slave out of range or not CSP (any required logging can go here during testing)
+        }
+    }
 }
 
 /**
- * Sends the position and velocity of every motor to the rover
+ * @brief Builds proto for position and velocity for each motor then sends over the rover socket
+ * 
  */
 void send_status() {
-    //collect them then send them over the socket
+    ethercat::MasterStatus status;
+    for (int slave = 1; slave <= config::NUM_MOTORS; slave++) {
+        int32_t position, velocity;
+        if (!ecat_rt_motor_state(slave, &position, &velocity)) {
+            continue;
+        }
+        ethercat::MotorStatus *motor = status.add_motors();
+        motor->set_slave_index(slave);
+        motor->set_position_deg(count2angle(position));
+        motor->set_velocity_deg_s(count2angle(velocity));
+    }
+
+    std::string bytes;
+    status.SerializeToString(&bytes);
+    if (sendto(sock_fd, bytes.data(), bytes.size(), MSG_DONTWAIT,
+               (const sockaddr *)&status_addr, sizeof(status_addr)) < 0) {
+        // Can do any error handling here if required
+    }
 }
 
 
