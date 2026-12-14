@@ -48,6 +48,7 @@ struct shared_motor_t {
     std::atomic<int32_t> goal{0};
     std::atomic<int32_t> actual_position{0};
     std::atomic<int32_t> actual_velocity{0};
+    std::atomic<bool> valid{false}; // Flags if motor's readings are live
 };
 shared_motor_t shared_motors[config::MAX_MOTORS + 1];
 
@@ -75,6 +76,8 @@ void update_motors(double cycle_time_ns) {
     for (int slave = 1; slave <= ec_slavecount; slave++) {
         // skip disconnected slaves
         if (!motors[slave].ec_connected) {
+            // Slave not connected, should not count readings as valid
+            shared_motors[slave].valid.store(false, std::memory_order_release);
             continue;
         }
 
@@ -132,6 +135,8 @@ void update_motors(double cycle_time_ns) {
         //publish the state of each mototr
         shared_motors[slave].actual_position.store(motor.txpdo.actual_position, std::memory_order_relaxed);
         shared_motors[slave].actual_velocity.store(motor.txpdo.actual_velocity, std::memory_order_relaxed);
+        // Data is live, set valid flag to true
+        shared_motors[slave].valid.store(true, std::memory_order_release);
     }
 }
 
@@ -481,10 +486,10 @@ bool ecat_rt_set_goal(int slave, int32_t goal) {
  * @param position Actual position in encoder counts
  * @param velocity Actual velocity in counts/s
  * @return true if succesful
- * @return false if motor is out of range
+ * @return false if motor is out of range or readings are not live
  */
 bool ecat_rt_motor_state(int slave, int32_t *position, int32_t *velocity) {
-    if (slave < 1 || slave > config::NUM_MOTORS) {
+    if (slave < 1 || slave > config::NUM_MOTORS || !shared_motors[slave].valid.load(std::memory_order_acquire)) {
         return false;
     }
     *position = shared_motors[slave].actual_position.load(std::memory_order_relaxed);
