@@ -41,8 +41,16 @@ const csp_trajectory_limits_t CSP_LIMITS = {config::CSP_PROFILE_VELOCITY, config
 csv_trajectory_t csv_trajectories[config::MAX_MOTORS + 1];
 const csv_trajectory_limits_t CSV_LIMITS = {config::MAX_VELOCITY, config::CSV_PROFILE_ACCEL};
 
-// DEMONSTRATION ONLY
-int32_t start_pos[config::MAX_MOTORS + 1];  // position each motor started in
+//goals from the rover and motor state for the rover
+//atomic to share with IPC thread
+struct shared_motor_t {
+    std::atomic<bool> has_goal{false};
+    std::atomic<int32_t> goal{0};
+    std::atomic<int32_t> actual_position{0};
+    std::atomic<int32_t> actual_velocity{0};
+    std::atomic<bool> valid{false}; // Flags if motor's readings are live
+};
+shared_motor_t shared_motors[config::MAX_MOTORS + 1];
 
 /**
  * Updates connection state, CiA 402 state machine and targets for every motor (one RT cycle)
@@ -68,6 +76,8 @@ void update_motors(double cycle_time_ns) {
     for (int slave = 1; slave <= ec_slavecount; slave++) {
         // skip disconnected slaves
         if (!motors[slave].ec_connected) {
+            // Slave not connected, should not count readings as valid
+            shared_motors[slave].valid.store(false, std::memory_order_release);
             continue;
         }
 
@@ -98,21 +108,16 @@ void update_motors(double cycle_time_ns) {
             csv_trajectory_reset(&csv_trajectory);
             motor.rxpdo.target_velocity = 0;
             motor.rxpdo.target_position = motor.txpdo.actual_position;
-
-            start_pos[slave] = motor.txpdo.actual_position; // demo
         }
         else if (motor.rxpdo.mode_of_operation == MODE_CSP) {
-            /**
-             * DEMONSTRATION PURPOSE ONLY
-             * A CSP motor will swing back and forth between two setpoints
-             */
-            if (csp_trajectory_goal_reached(&csp_trajectory)) {
-                int32_t end_pos = start_pos[slave] + angle2count(config::DEMO_CSP_SWING_DEG[slave-1]);
-                int32_t target_pos = (csp_trajectory.goal == end_pos) ? start_pos[slave] : end_pos;
-                csp_trajectory_set_goal(&csp_trajectory, target_pos);
+
+            //follow the goal sent by the rover for the motor
+            shared_motor_t &shared = shared_motors[slave];
+            if (shared.has_goal.load(std::memory_order_acquire)) {
+                csp_trajectory_set_goal(&csp_trajectory, shared.goal.load(std::memory_order_relaxed));
             }
             motor.rxpdo.target_position = csp_trajectory_step(&csp_trajectory, &CSP_LIMITS, cycle_time_s);
-            motor.rxpdo.target_velocity = 0;    // unused in CSP
+            motor.rxpdo.target_velocity = 0;
         }
         else if (motor.rxpdo.mode_of_operation == MODE_CSV) {
             /**
@@ -126,6 +131,12 @@ void update_motors(double cycle_time_ns) {
 
         // copy RXPDO data from local array to SOEM array
         memcpy(ec_slave[slave].outputs, &(motors[slave].rxpdo), sizeof(rxpdo_t));
+
+        //publish the state of each mototr
+        shared_motors[slave].actual_position.store(motor.txpdo.actual_position, std::memory_order_relaxed);
+        shared_motors[slave].actual_velocity.store(motor.txpdo.actual_velocity, std::memory_order_relaxed);
+        // Data is live, set valid flag to true
+        shared_motors[slave].valid.store(true, std::memory_order_release);
     }
 }
 
@@ -136,7 +147,6 @@ void update_motors(double cycle_time_ns) {
 void print_motors() {
     printf("WKC: %d | expected WKC: %d\n", wkc, expectedWKC);
     for (int slave = 1; slave <= ec_slavecount; slave++) {
-        
         // CSV motor print
         if (motors[slave].rxpdo.mode_of_operation == MODE_CSV) {
             printf("Motor %d: SW=0x%04x, CW=0x%04x, pos=%.2f, vel=%.2f, target_vel=%d, mode=%s, fault=%d, op_en=%d, ec_connected=%d\n", slave,
@@ -356,7 +366,7 @@ void *ecatcheck(void *ptr) {
         if (current_wkc < expectedWKC) {
             consecutive_errors++;
 
-            if (consecutive_errors == config::WKC_ERROR_THRESHOLD || 
+            if (consecutive_errors == config::WKC_ERROR_THRESHOLD ||
                 (consecutive_errors > config::WKC_ERROR_THRESHOLD &&
                 consecutive_errors % config::WKC_REPORT_INTERVAL == 0)) {
                 printf("WARNING: Working counter error (%d%d) for %d ms\n",
@@ -445,5 +455,44 @@ bool ecat_rt_start(int cycle_time_us) {
                           config::THREAD_STACK_SIZE, ecatcheck, NULL)) {
         return false;
     }
+    return true;
+}
+
+// TODO: Check goal and motor state on hardware
+/**
+ * @brief Sets goal for a motor in CSP mode, storing using atomic variables
+ * 
+ * @param slave Target motor 
+ * @param goal Target goal in encoder counts 
+ * @return true if operation succesful 
+ * @return false if slave is out of range or motor is not in CSP mode
+ */
+bool ecat_rt_set_goal(int slave, int32_t goal) {
+    //Check if slave is in range and is in position mode
+    if (slave < 1 || slave > config::NUM_MOTORS || config::MOTOR_MODES[slave - 1] != MODE_CSP) {
+        return false;
+    }
+    // Set goal and then store has goal
+    shared_motor_t &shared = shared_motors[slave];
+    shared.goal.store(goal, std::memory_order_relaxed);
+    shared.has_goal.store(true, std::memory_order_release);
+    return true;
+}
+// TODO: Confirm units of each
+/**
+ * @brief Report current position and velocity of a particular motor
+ * 
+ * @param slave Motor to be checked
+ * @param position Actual position in encoder counts
+ * @param velocity Actual velocity in counts/s
+ * @return true if succesful
+ * @return false if motor is out of range or readings are not live
+ */
+bool ecat_rt_motor_state(int slave, int32_t *position, int32_t *velocity) {
+    if (slave < 1 || slave > config::NUM_MOTORS || !shared_motors[slave].valid.load(std::memory_order_acquire)) {
+        return false;
+    }
+    *position = shared_motors[slave].actual_position.load(std::memory_order_relaxed);
+    *velocity = shared_motors[slave].actual_velocity.load(std::memory_order_relaxed);
     return true;
 }
